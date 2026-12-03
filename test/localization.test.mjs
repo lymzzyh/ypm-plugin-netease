@@ -109,8 +109,8 @@ test("收藏歌曲按收藏时间倒序，并缓存排序结果", async () => {
   assert.equal(r.store.get("likedIds").join(","), "2,3,1");
   const before = r.requests.length;
   const cached = await r.plugin.liked({ offset: 0 });
-  // 排序结果走缓存：只多出本页的歌曲详情请求，不重新查找歌单。
-  assert.equal(r.requests.length, before + 1);
+  // 排序结果和本页详情都走缓存：不重新查找歌单，也不重复拉详情。
+  assert.equal(r.requests.length, before);
   assert.equal(r.requests.filter((q) => q.payload.uid && q.payload.limit).length, 1);
   assert.equal(cached.tracks.map((t) => t.id).join(","), "2,3,1");
 });
@@ -254,12 +254,17 @@ for (const locale of Object.keys(dictionaries)) {
   test(`${locale}：导航、分类、占位、错误和扫码提示均使用当前语言`, async () => {
     const r = await runtime(locale);
     const d = dictionaries[locale];
-    const page = await r.plugin.browse({ page: "playlists:华语:0" });
-    assert.equal(page.title, d["热门歌单"]);
-    assert.equal(page.tabs[1].title, d["华语"]);
-    assert.equal(page.tabs[1].page, "playlists:华语:0");
-    assert.equal(r.requests[0].payload.cat, "华语");
-    assert.equal(page.sections[1].links[0].title, d["下一页"]);
+    const page = await r.plugin.browse({ page: "square:华语" });
+    assert.equal(page.title, d["歌单广场"]);
+    const tabs = await r.plugin.browse({});
+    assert.equal(tabs.title, d["精选"]);
+    assert.ok(tabs.tabs.some((t) => t.title === d["精选"] && t.page === "feature" && t.selected));
+    assert.ok(tabs.tabs.some((t) => t.title === d["歌单广场"] && t.page === "square"));
+    assert.ok(tabs.tabs.some((t) => t.title === d["排行榜"] && t.page === "chart"));
+    assert.ok(tabs.tabs.some((t) => t.title === d["我的云盘"] && t.page === "cloud"));
+    assert.ok(tabs.tabs.some((t) => t.title === d["华语"] && t.page === "style:华语"));
+    assert.equal(page.filters[0].find((c) => c.selected).title, d["华语"]);
+    assert.ok(r.requests.some((q) => q.payload.cat === "华语"));
     assert.equal(r.models.track({}).name, d["未知歌曲"]);
     assert.equal(r.models.track({ name: "每日推荐" }).name, "每日推荐");
     await assert.rejects(r.plugin.liked({}), (e) => e.code === "signIn" && e.message === d["请先登录网易云音乐"]);
@@ -459,7 +464,7 @@ test("云盘可从发现页进入，新版宿主通过筛选标签翻页", async
   const page = await r.plugin.browse({ page: "cloud" });
   assert.equal(page.filters[0][0].page, "cloud:1");
   assert.ok(page.tabs.some(t => t.page === "cloud" && t.selected));
-  assert.ok(page.tabs.some(t => t.page === ""));
+  assert.ok(page.tabs.some(t => t.page === "feature"));
 });
 
 test("喜欢的歌曲按红心歌单顺序返回并附带收藏时间，分页复用快照且补齐缺失曲目", async () => {
@@ -672,4 +677,123 @@ test("歌曲评论按热门/最新返回并映射字段，分页参数与资源�
   assert.equal("replyTo" in newest.comments[1], false);
   assert.equal(r.requests.at(-1).payload.offset, 20);
   await assert.rejects(r.plugin.comments({ id: "abc" }), (e) => e.code === "unavailable");
+});
+
+test("发现页默认是精选，tab 结构照客户端：精选/歌单广场/排行榜/云盘/风格频道", async () => {
+  const r = await runtime("zh-CN");
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/user/playlist")) {
+      return { code: 200, playlist: [
+        { id: 1, name: "一周新歌推荐", playCount: 5e6, updateTime: 2, coverImgUrl: "http://p1.music.126.net/a.jpg" },
+        { id: 2, name: "私人雷达 | 每日更新", playCount: 9e6, updateTime: 3, coverImgUrl: "http://p1.music.126.net/b.jpg" },
+        { id: 3, name: "小众冷门", playCount: 100, updateTime: 9, coverImgUrl: "http://p1.music.126.net/c.jpg" },
+      ] };
+    }
+    if (url.endsWith("/eapi/personalized/newsong")) {
+      return { code: 200, result: [{ song: { id: 11, name: "新歌一", ar: [], al: {}, dt: 1000 } }] };
+    }
+    if (url.endsWith("/eapi/toplist/detail")) {
+      return { code: 200, list: [{ id: 5, name: "飙升榜", tracks: [{ first: "甲", second: "乙" }] }] };
+    }
+    if (payload.c) return { code: 200, songs: [], privileges: [] };
+    return { code: 200 };
+  };
+  const page = await r.plugin.browse({});
+  assert.equal(page.title, "精选");
+  assert.equal(JSON.stringify(page.tabs.slice(0, 4).map((t) => [t.title, t.page])),
+    JSON.stringify([["精选", "feature"], ["歌单广场", "square"], ["排行榜", "chart"], ["我的云盘", "cloud"]]));
+  assert.ok(page.tabs.find((t) => t.page === "feature").selected);
+  assert.ok(page.tabs.some((t) => t.title === "华语" && t.page === "style:华语"));
+  // 雷达歌单不进官方歌单 shelf，播放量不足百万的也不进
+  const shelf = page.sections.find((s) => s.style === "shelf");
+  assert.equal(JSON.stringify(shelf.playlists.map((p) => p.id)), JSON.stringify(["1"]));
+  assert.equal(shelf.playlists[0].imageUrl, "https://p1.music.126.net/a.jpg?param=512y512");
+  assert.equal(page.sections.find((s) => s.style === "songs").tracks[0].name, "新歌一");
+  assert.equal(page.sections.find((s) => s.style === "charts").playlists[0].tracks[0].name, "甲");
+});
+
+test("歌单广场按分类出网格，更多分类按组折叠", async () => {
+  const r = await runtime("zh-CN");
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/playlist/list")) return { code: 200, playlists: [{ id: 7, name: "华语热门", coverImgUrl: "http://p1.music.126.net/a.jpg" }] };
+    if (url.endsWith("/eapi/playlist/catalogue")) {
+      return { code: 200, categories: { "0": "语种", "1": "风格" }, sub: [
+        { name: "华语", category: 0 }, { name: "摇滚", category: 1 },
+      ] };
+    }
+    return { code: 200, playlist: [] };
+  };
+  const page = await r.plugin.browse({ page: "square:华语" });
+  assert.equal(page.title, "歌单广场");
+  assert.equal(page.filters[0].find((c) => c.selected).title, "华语");
+  const more = page.filters[0].find((c) => c.title === "更多分类");
+  assert.equal(JSON.stringify(more.groups.map((g) => g.title)), JSON.stringify(["语种", "风格"]));
+  assert.equal(more.groups[0].options[0].page, "square:华语");
+  assert.equal(page.sections[0].playlists[0].name, "华语热门");
+  assert.ok(page.tabs.find((t) => t.page === "square").selected);
+  // 未知的分类也会出现在筛选行里并保持选中
+  const custom = await r.plugin.browse({ page: "square:古风" });
+  assert.equal(custom.filters[0].find((c) => c.selected).title, "古风");
+});
+
+test("排行榜 tab 用 v2 分组，官方榜带前三名", async () => {
+  const r = await runtime("zh-CN");
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/toplist/detail/v2")) {
+      return { code: 200, data: [
+        { name: "官方榜", displayType: "TOP_3", list: [
+          { id: 1, targetType: "PLAYLIST", name: "飙升榜", coverUrl: "http://p1.music.126.net/a.jpg", updateFrequency: "每天更新", tracks: [{ first: "歌一", second: "歌手一" }] },
+          { id: 2, targetType: "ARTIST", name: "不是歌单" },
+        ] },
+        { name: "全球榜", list: [{ id: 3, targetType: "PLAYLIST", name: "全球榜一", coverUrl: "http://p1.music.126.net/b.jpg" }] },
+      ] };
+    }
+    return { code: 200 };
+  };
+  const page = await r.plugin.browse({ page: "chart" });
+  assert.equal(page.title, "排行榜");
+  const official = page.sections.find((s) => s.title === "官方榜");
+  assert.equal(official.style, "charts");
+  assert.equal(official.playlists.length, 1);
+  assert.equal(official.playlists[0].tracks[0].artists[0].name, "歌手一");
+  assert.equal(official.playlists[0].imageUrl, "https://p1.music.126.net/a.jpg?param=512y512");
+  const global = page.sections.find((s) => s.title === "全球榜");
+  assert.equal(global.style, "grid");
+  assert.equal(global.playlists[0].id, "3");
+});
+
+test("风格频道取精品和热门歌单，未知名称原样查询，非法页面报错", async () => {
+  const r = await runtime("zh-CN");
+  const cats = [];
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/playlist/highquality/list")) { cats.push(["best", payload.cat]); return { code: 200, playlists: [{ id: 1, name: "精品一" }] }; }
+    if (url.endsWith("/eapi/playlist/list")) { cats.push(["hot", payload.cat]); return { code: 200, playlists: [{ id: 2, name: "热门一" }] }; }
+    return { code: 200 };
+  };
+  const page = await r.plugin.browse({ page: "style:摇滚" });
+  assert.equal(page.title, "摇滚");
+  assert.equal(JSON.stringify(cats), JSON.stringify([["best", "摇滚"], ["hot", "摇滚"]]));
+  assert.equal(page.sections.find((s) => s.title === "精品歌单").playlists[0].name, "精品一");
+  assert.equal(page.sections.find((s) => s.title === "热门歌单").playlists[0].name, "热门一");
+  // 电音映射到电子分类
+  cats.length = 0;
+  await r.plugin.browse({ page: "style:电音" });
+  assert.equal(JSON.stringify(cats[0]), JSON.stringify(["best", "电子"]));
+  // 空风格参数落到第一个频道（欧美）
+  const first = await r.plugin.browse({ page: "style" });
+  assert.ok(first.tabs.find((t) => t.page === "style:欧美").selected);
+  await assert.rejects(r.plugin.browse({ page: "nonsense" }), (e) => e.code === "unsupported");
+});
+
+test("旧的分类分页链接重定向进歌单广场", async () => {
+  const r = await runtime("zh-CN");
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/playlist/list")) return { code: 200, playlists: [] };
+    if (url.endsWith("/eapi/playlist/catalogue")) return { code: 200 };
+    return { code: 200 };
+  };
+  const page = await r.plugin.browse({ page: "playlists:华语:0" });
+  assert.equal(page.title, "歌单广场");
+  assert.equal(page.filters[0].find((c) => c.selected).title, "华语");
+  assert.ok(page.tabs.find((t) => t.page === "square").selected);
 });

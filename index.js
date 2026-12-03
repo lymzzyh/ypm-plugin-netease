@@ -11,7 +11,8 @@ const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
 const currentId = () => host.storage.get("account")?.id || "";
 const sessionKey = (userId) => `${userId}:${host.storage.get("sessionEpoch") || 0}`;
 const attachAdded = (track, added) => (track && added ? { ...track, added } : track);
-const isLikedPlaylist = (x, userId) => Boolean(userId) && String(x?.creator?.userId ?? x?.userId ?? "") === userId && Number(x?.specialType) === 5;
+// 「我喜欢的音乐」固定是 specialType 5；自己的歌单列表里 creator 就是本人，接口偶尔不返回 creator。
+const isLikedPlaylist = (x, userId) => Number(x?.specialType) === 5 && (!userId || !x?.creator?.userId || String(x.creator.userId) === String(userId));
 let loginSequence = 0;
 let likedPlaylistCache = null;
 let likedCache = null;
@@ -260,13 +261,23 @@ async function likedIds() {
 async function likedPlaylistId(user) {
   const key = sessionKey(user.id);
   if (likedPlaylistCache?.key === key) return likedPlaylistCache.id;
+  const stored = host.storage.get("likedListId");
+  if (stored) {
+    if (sessionKey(currentId()) === key) likedPlaylistCache = { key, id: String(stored) };
+    return String(stored);
+  }
   for (let offset = 0; offset < 10000; offset += 1000) {
     const j = await api("/api/user/playlist", { uid: user.id, limit: 1000, offset, includeVideo: false });
     const items = j.playlist || [];
     const found = items.find((x) => isLikedPlaylist(x, user.id));
     if (found?.id != null) {
       const value = String(found.id);
-      if (sessionKey(currentId()) === key) likedPlaylistCache = { key, id: value };
+      if (sessionKey(currentId()) === key) {
+        likedPlaylistCache = { key, id: value };
+        host.storage.set("likedListId", value);
+        // 列表里顺手就有封面，省一次详情请求。
+        if (found.coverImgUrl && !host.storage.get("likedCover")) host.storage.set("likedCover", String(found.coverImgUrl));
+      }
       return value;
     }
     if (!j.more || !items.length) return "";
@@ -283,18 +294,18 @@ async function likedSnapshot(refresh) {
   let known = new Map();
   const playlistId = await likedPlaylistId(user);
   if (playlistId) {
-    const j = await api("/api/v6/playlist/detail", { id: id(playlistId), n: 1000, s: 0 });
+    // n=0 只要 trackIds 和收藏时间，详情按页再补；接口不保证顺序，按收藏时间倒序排。
+    const j = await api("/api/v6/playlist/detail", { id: id(playlistId), n: 0, s: 0 });
     const p = j.playlist;
-    if (p) {
+    if (p && Array.isArray(p.trackIds) && p.trackIds.length) {
+      entries = p.trackIds
+        .map((x) => ({ id: String(x.id), at: Number(x.at) || 0, added: model.timestamp(x.at) }))
+        .sort((a, b) => b.at - a.at)
+        .map(({ id: trackId, added }) => ({ id: trackId, added }));
       const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
       known = new Map((p.tracks || []).map((x) => [String(x.id), model.track(x, privileges.get(String(x.id)))]));
-      if (Array.isArray(p.trackIds) && p.trackIds.length) {
-        entries = p.trackIds.map((x) => ({ id: String(x.id), added: model.timestamp(x.at) }));
-      } else if (known.size) {
-        entries = [...known.keys()].map((trackId) => ({ id: trackId, added: "" }));
-      } else if (!Number(p.trackCount)) {
-        entries = [];
-      }
+    } else if (p && !Number(p.trackCount) && Array.isArray(p.trackIds)) {
+      entries = [];
     }
   }
   // 找不到红心歌单或详情缺少曲目编号时，回退到喜欢编号列表接口。
@@ -303,7 +314,12 @@ async function likedSnapshot(refresh) {
     known = new Map();
   }
   const snapshot = { key, fetchedAt: Date.now(), entries, known };
-  if (sessionKey(currentId()) === key) likedCache = snapshot;
+  if (sessionKey(currentId()) === key) {
+    likedCache = snapshot;
+    // likedIds 的短缓存跟着排序结果走，isLiked 这类查询不用重新打接口。
+    host.storage.set("likedIds", entries.map((x) => x.id));
+    host.storage.set("likedAt", Date.now());
+  }
   return snapshot;
 }
 
@@ -451,51 +467,261 @@ export async function home() {
   return { title: t("网易云音乐"), sections };
 }
 
-export async function browse({ page = "" }) {
-  if (page === "cloud" || page.startsWith("cloud:")) {
-    requireAccount();
-    const rawOffset = page === "cloud" ? "0" : page.slice(6);
-    if (!/^\d+$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) fail("unsupported", "不支持这个发现页面");
-    const offset = Number(rawOffset);
-    const j = await api("/api/v1/cloud/get", { limit: PAGE, offset });
-    if (!Array.isArray(j.data)) fail("failed", "网易云返回了无法识别的响应，请稍后重试");
-    const next = offset + j.data.length;
-    const more = j.data.length > 0 && (j.hasMore == null ? Number(j.count) > next : j.hasMore === true || j.hasMore === 1);
-    const sections = [{ title: t("我的云盘"), tracks: j.data.map((x) => model.cloudTrack(x)), empty: t("云盘中还没有歌曲") }];
-    const links = [];
-    if (offset > 0) links.push({ title: t("上一页"), page: `cloud:${Math.max(0, offset - PAGE)}` });
-    if (more) links.push({ title: t("下一页"), page: `cloud:${next}` });
-    if (links.length) sections.push({ links });
-    return {
-      title: t("我的云盘"), sections,
-      tabs: [{ title: t("热门歌单"), page: "" }, { title: t("我的云盘"), page: "cloud", selected: true }],
-      // 新版宿主的发现页通过 filters 翻页，保留 links 兼容旧版页面。
-      filters: links.length ? [links] : [],
-    };
+// ── 发现 ──
+// 照搬网易云客户端「发现」的结构：精选、歌单广场、排行榜和一排风格频道。
+// page 形如「tab:参数」；云盘页保留「cloud[:偏移]」的旧格式，宿主导航直接指向它。
+
+const FEATURED_OFFICIAL = "1463586082"; // 「云音乐官方歌单」账号：官方歌单和雷达歌单都在这里
+let officialCache = null;
+let catalogueCache = null;
+
+function splitTitle(raw) {
+  // 雷达歌单的名字是「华语私人雷达 | 最懂你的华语推荐 每日更新35首」，标题和说明分开显示
+  const s = String(raw || "").trim();
+  const i = s.indexOf("|");
+  return i > 0 ? [s.slice(0, i).trim(), s.slice(i + 1).trim()] : [s, ""];
+}
+
+function cover(u, size = 512) {
+  const url = String(u || "").replace(/^http:\/\//, "https://").split("?")[0];
+  return /\.music\.126\.net\//.test(url) ? `${url}?param=${size}y${size}` : url;
+}
+
+function featuredPlaylist(x) {
+  const [name, subtitle] = splitTitle(x.name);
+  return {
+    id: String(x.id), name, imageUrl: cover(x.coverImgUrl || x.picUrl),
+    subtitle, plays: x.playCount || 0,
+    description: x.description || "", owner: x.creator?.nickname || "",
+    trackCount: x.trackCount || 0,
+  };
+}
+
+function officialLists() {
+  if (!officialCache) {
+    officialCache = api("/api/user/playlist", { uid: FEATURED_OFFICIAL, limit: 1000, offset: 0 })
+      .then((r) => r.playlist || [])
+      .catch((e) => {
+        officialCache = null;
+        throw e;
+      });
   }
+  return officialCache;
+}
+
+// 客户端「精选」里的官方歌单是按人挑的，接口没公开。官方账号下播放量高的几张
+// 基本就是每周更新的那些（一周新歌、流行趋势…）。
+async function officialPicks() {
+  return (await officialLists())
+    .filter((p) => !/雷达/.test(p.name) && p.playCount >= 1e6)
+    .sort((a, b) => b.updateTime - a.updateTime)
+    .slice(0, 18)
+    .map(featuredPlaylist);
+}
+
+async function newSongs() {
+  const j = await api("/api/personalized/newsong", { limit: 24 });
+  const songs = (j.result || []).map((x) => x.song).filter(Boolean);
+  return hydrate(songs);
+}
+
+// 歌曲列表补详情（专辑封面、可播性），拿不到详情就退回原始数据。
+async function hydrate(songs) {
+  if (!songs || !songs.length) return [];
+  let full = [];
+  try {
+    full = await details(songs.map((s) => String(s.id)).filter((x) => /^\d+$/.test(x)));
+  } catch (_) { /* 详情失败就用原始数据 */ }
+  // details 对缺失的 id 补的是占位曲，不能拿它覆盖原始数据。
+  const by = new Map(full.filter((x) => x.name && x.name !== t("歌曲暂不可用")).map((x) => [x.id, x]));
+  return songs.map((s) => by.get(String(s.id)) || model.track(s, s.privilege));
+}
+
+async function settledJobs(jobs) {
+  const parts = await Promise.allSettled(jobs);
+  const out = parts.map((p) => (p.status === "fulfilled" ? p.value : null));
+  if (out.every((x) => !x || !x.length)) {
+    const failed = parts.find((p) => p.status === "rejected");
+    if (failed) throw failed.reason;
+  }
+  return out;
+}
+
+// 首页风格的榜单卡：带前三名。/api/toplist/detail 返回各榜前三名曲目。
+async function chartCards(limit = 0) {
+  const j = await api("/api/toplist/detail");
+  const list = (j.list || []).filter((x) => x.tracks && x.tracks.length);
+  return (limit ? list.slice(0, limit) : list).map((x) => ({
+    ...model.playlist(x, currentId()),
+    description: x.updateFrequency || "",
+    tracks: x.tracks.slice(0, 3).map((song, i) => ({
+      id: `${x.id}-${i}`,
+      name: song.first || "",
+      artists: [{ id: "", name: song.second || "" }],
+    })),
+  }));
+}
+
+// 精选 tab：官方歌单、最新音乐、榜单精选，和客户端「精选」一致。
+async function featureTab() {
+  const [lists, songs, tops] = await settledJobs([officialPicks(), newSongs(), chartCards(4)]);
+  const sections = [];
+  if (lists && lists.length) sections.push({ title: t("官方歌单"), style: "shelf", playlists: lists });
+  if (songs && songs.length) sections.push({ title: t("最新音乐"), style: "songs", tracks: songs });
+  if (tops && tops.length) sections.push({ title: t("排行榜"), style: "charts", playlists: tops });
+  return { title: t("精选"), sections };
+}
+
+// 歌单广场：一排常用分类，后面「更多分类」按语种/风格/场景/情感/主题分组。
+const SQUARE = ["推荐", "官方", "精品", "华语", "流行", "摇滚", "民谣", "电子", "轻音乐"];
+
+function catalogue() {
+  if (!catalogueCache) {
+    catalogueCache = api("/api/playlist/catalogue").catch((e) => {
+      catalogueCache = null;
+      throw e;
+    });
+  }
+  return catalogueCache;
+}
+
+async function squareTab(cat) {
+  const chip = (c) => ({ title: t(c), page: `square:${c}`, selected: c === cat });
+  const [lists, cats] = await Promise.all([
+    cat === "推荐"
+      ? api("/api/personalized/playlist", { limit: 60, total: true }).then((r) => r.result || [])
+      : cat === "官方"
+        ? officialLists().then((xs) => xs.filter((p) => !/雷达/.test(p.name)).sort((a, b) => b.playCount - a.playCount).slice(0, 60))
+        : cat === "精品"
+          ? api("/api/playlist/highquality/list", { cat: "全部", limit: 60 }).then((r) => r.playlists || [])
+          : api("/api/playlist/list", { cat, order: "hot", limit: 60, offset: 0, total: true }).then((r) => r.playlists || []),
+    catalogue().catch(() => null),
+  ]);
+  const row = SQUARE.map(chip);
+  if (!SQUARE.includes(cat)) row.push(chip(cat));
+  if (cats && cats.sub) {
+    const groups = Object.entries(cats.categories || {}).map(([k, title]) => ({
+      title: t(title),
+      options: cats.sub.filter((x) => String(x.category) === k).map((x) => chip(x.name)),
+    }));
+    row.push({ title: t("更多分类"), page: "", groups });
+  }
+  return {
+    title: t("歌单广场"),
+    filters: [row],
+    sections: [{ title: "", style: "grid", playlists: lists.map((x) => model.playlist(x, currentId())) }],
+  };
+}
+
+// 排行榜 tab：官方榜带前三名，其余按分组只给封面。
+async function chartTab() {
+  const j = await api("/api/toplist/detail/v2");
+  const sections = [];
+  for (const g of j.data || []) {
+    const list = (g.list || []).filter((x) => x.id && x.targetType === "PLAYLIST");
+    if (!list.length) continue;
+    if (g.displayType === "TOP_3") {
+      sections.push({
+        title: g.name,
+        style: "charts",
+        playlists: list.map((x) => ({
+          id: String(x.id), name: x.name, imageUrl: cover(x.coverUrl),
+          description: x.updateFrequency || "",
+          tracks: (x.tracks || []).slice(0, 3).map((song, i) => ({ id: `${x.id}-${i}`, name: song.first || "", artists: [{ id: "", name: song.second || "" }] })),
+        })),
+      });
+    } else {
+      sections.push({
+        title: g.name,
+        style: "grid",
+        playlists: list.map((x) => ({ id: String(x.id), name: x.name, imageUrl: cover(x.coverUrl || x.firstCoverUrl), subtitle: x.updateFrequency || "" })),
+      });
+    }
+  }
+  return { title: t("排行榜"), sections };
+}
+
+// 风格频道在客户端里是单独搭的页面，接口没公开，这里用同名的歌单分类代替。
+const STYLES = [
+  ["欧美", "欧美"], ["情歌", "浪漫"], ["出行", "旅行"], ["R&B", "R&B/Soul"], ["放松", "放松"],
+  ["驾车", "驾车"], ["摇滚", "摇滚"], ["跑步", "运动"], ["说唱", "说唱"], ["电音", "电子"],
+  ["OST", "影视原声"], ["舞蹈", "舞曲"], ["乡村乐", "乡村"], ["经典", "经典"], ["粤语", "粤语"],
+  ["K-Pop", "韩语"], ["日语", "日语"], ["游戏", "游戏"], ["轻音乐", "轻音乐"], ["二次元", "ACG"],
+  ["古典", "古典"], ["儿歌", "儿童"], ["爵士", "爵士"], ["民谣", "民谣"], ["拉丁", "拉丁"],
+  ["国风", "古风"], ["蓝调", "蓝调"], ["乐器", "器乐"], ["华语", "华语"], ["专注", "学习"],
+];
+
+// 顶部分类卡：精选、歌单广场、排行榜、我的云盘，后面是风格频道。
+const TABS = [
+  ["精选", "feature"], ["歌单广场", "square"], ["排行榜", "chart"], ["我的云盘", "cloud"],
+  ...STYLES.map(([title]) => [title, `style:${title}`]),
+];
+
+function discoverTabs(active) {
+  return TABS.map(([title, page]) => ({ title: t(title), page, selected: page === active }));
+}
+
+async function styleTab(name) {
+  const cat = (STYLES.find(([title]) => title === name) || [name, name])[1];
+  const [best, hot] = await settledJobs([
+    api("/api/playlist/highquality/list", { cat, limit: 18 }).then((r) => (r.playlists || []).map((x) => model.playlist(x, currentId()))),
+    api("/api/playlist/list", { cat, order: "hot", limit: 48, offset: 0, total: true }).then((r) => (r.playlists || []).map((x) => model.playlist(x, currentId()))),
+  ]);
+  const sections = [];
+  if (best && best.length) sections.push({ title: t("精品歌单"), style: "shelf", playlists: best });
+  if (hot && hot.length) sections.push({ title: t("热门歌单"), style: "grid", playlists: hot });
+  return { title: t(name), sections };
+}
+
+async function cloudPage(page) {
+  requireAccount();
+  const rawOffset = page === "cloud" ? "0" : page.slice(6);
+  if (!/^\d+$/.test(rawOffset) || !Number.isSafeInteger(Number(rawOffset))) fail("unsupported", "不支持这个发现页面");
+  const offset = Number(rawOffset);
+  const j = await api("/api/v1/cloud/get", { limit: PAGE, offset });
+  if (!Array.isArray(j.data)) fail("failed", "网易云返回了无法识别的响应，请稍后重试");
+  const next = offset + j.data.length;
+  const more = j.data.length > 0 && (j.hasMore == null ? Number(j.count) > next : j.hasMore === true || j.hasMore === 1);
+  const sections = [{ title: t("我的云盘"), tracks: j.data.map((x) => model.cloudTrack(x)), empty: t("云盘中还没有歌曲") }];
+  const links = [];
+  if (offset > 0) links.push({ title: t("上一页"), page: `cloud:${Math.max(0, offset - PAGE)}` });
+  if (more) links.push({ title: t("下一页"), page: `cloud:${next}` });
+  if (links.length) sections.push({ links });
+  return {
+    title: t("我的云盘"), sections,
+    tabs: discoverTabs("cloud"),
+    // 新版宿主的发现页通过 filters 翻页，保留 links 兼容旧版页面。
+    filters: links.length ? [links] : [],
+  };
+}
+
+export async function browse({ page = "" }) {
+  // 云盘（含分页）和每日推荐保留独立页面；其余按客户端发现的 tab 结构走。
+  if (page === "cloud" || page.startsWith("cloud:")) return cloudPage(page);
   if (page === "daily") {
     requireAccount();
     const j = await api("/api/v3/discovery/recommend/songs", {});
     return { title: t("每日推荐歌曲"), sections: [{ tracks: (j.data?.dailySongs || []).map((x) => model.track(x)) }] };
   }
-  if (page === "charts") {
-    const j = await api("/api/toplist");
-    return { title: t("排行榜"), sections: [{ style: "grid", playlists: (j.list || []).map((x) => model.playlist(x, currentId())) }] };
-  }
   if (page === "new-albums") {
     const j = await api("/api/discovery/newAlbum");
     return { title: t("最新专辑"), sections: [{ style: "grid", albums: (j.albums || []).map(model.album) }] };
   }
-  const [prefix, category = "全部", offset = "0"] = page.split(":");
-  if (page && prefix !== "playlists") fail("unsupported", "不支持这个发现页面");
-  const start = offsetOf(offset);
-  const j = await api("/api/playlist/list", { cat: category, order: "hot", limit: 30, offset: start, total: true });
-  const sections = [{ style: "grid", playlists: (j.playlists || []).map((x) => model.playlist(x, currentId())) }];
-  if (j.more) sections.push({ links: [{ title: t("下一页"), page: `playlists:${category}:${start + 30}` }] });
-  return {
-    title: t("热门歌单"), sections,
-    tabs: [...["全部", "华语", "欧美", "日语", "韩语", "轻音乐", "古典", "电子"].map((title) => ({ title: t(title), page: `playlists:${title}:0`, selected: title === category })), { title: t("我的云盘"), page: "cloud" }],
-  };
+  // 旧的分类分页链接（playlists:分类:偏移）重定向进歌单广场，保持首页入口可用。
+  if (page.startsWith("playlists:")) {
+    const [, category = "全部"] = page.split(":");
+    const body = await squareTab(category);
+    return { tabs: discoverTabs("square"), ...body };
+  }
+  const [tab, ...rest] = String(page || "feature").split(":");
+  const arg = rest.join(":");
+  if (!["feature", "square", "chart", "style"].includes(tab)) fail("unsupported", "不支持这个发现页面");
+  const active = tab === "style" ? `style:${arg || STYLES[0][0]}` : tab;
+  const body = await (tab === "square" ? squareTab(arg || "推荐")
+    : tab === "chart" ? chartTab()
+    : tab === "style" ? styleTab(arg || STYLES[0][0])
+    : featureTab());
+  return { tabs: discoverTabs(active), ...body };
 }
 
 export async function stream({ id: value, quality = "high" }) {
