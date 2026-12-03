@@ -109,8 +109,8 @@ test("收藏歌曲按收藏时间倒序，并缓存排序结果", async () => {
   assert.equal(r.store.get("likedIds").join(","), "2,3,1");
   const before = r.requests.length;
   const cached = await r.plugin.liked({ offset: 0 });
-  // 排序结果走缓存：只多出本页的歌曲详情请求，不重新查找歌单。
-  assert.equal(r.requests.length, before + 1);
+  // 排序结果和本页详情都走缓存：不重新查找歌单，也不重复拉详情。
+  assert.equal(r.requests.length, before);
   assert.equal(r.requests.filter((q) => q.payload.uid && q.payload.limit).length, 1);
   assert.equal(cached.tracks.map((t) => t.id).join(","), "2,3,1");
 });
