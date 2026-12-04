@@ -195,6 +195,19 @@ export async function playlist({ id: value }) {
   return { ...model.playlist(p, currentId()), station: HEARTBEAT, tracks, trackCount: p.trackCount ?? tracks.length };
 }
 
+export async function removeFromPlaylist({ id: value, trackIds = [] }) {
+  requireAccount();
+  const playlistId = id(value);
+  const tracks = [...new Set(trackIds.map(id))];
+  if (!tracks.length) return;
+  await api("/api/playlist/manipulate/tracks", {
+    op: "del",
+    pid: playlistId,
+    trackIds: JSON.stringify(tracks),
+    imme: "true",
+  });
+}
+
 export async function playlists() {
   const user = requireAccount();
   const key = sessionKey(user.id);

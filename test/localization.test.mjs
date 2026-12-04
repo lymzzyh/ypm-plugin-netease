@@ -673,3 +673,25 @@ test("歌曲评论按热门/最新返回并映射字段，分页参数与资源�
   assert.equal(r.requests.at(-1).payload.offset, 20);
   await assert.rejects(r.plugin.comments({ id: "abc" }), (e) => e.code === "unavailable");
 });
+
+test("从歌单中删除只向指定歌单发送 del 操作，并传递服务错误", async () => {
+  const r = await runtime("zh-CN");
+  const args = { id: "7", trackIds: ["9007199254740993", "9", "9"] };
+  await assert.rejects(r.plugin.removeFromPlaylist(args), { code: "signIn" });
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  await assert.rejects(r.plugin.removeFromPlaylist({ ...args, id: "invalid" }), { code: "unavailable" });
+  assert.equal(r.requests.length, 0);
+
+  r.env.body = { code: 200 };
+  await r.plugin.removeFromPlaylist(args);
+  assert.equal(r.requests.length, 1);
+  const { url, payload: { op, pid, trackIds, imme } } = r.requests[0];
+  assert.equal(url, "https://interfacepc.music.163.com/eapi/playlist/manipulate/tracks");
+  assert.deepEqual({ op, pid, trackIds, imme }, {
+    op: "del", pid: "7", trackIds: '["9007199254740993","9"]', imme: "true",
+  });
+
+  r.env.body = { code: 403, message: "无权操作该歌单" };
+  await assert.rejects(r.plugin.removeFromPlaylist(args), { code: "failed", message: /无权操作该歌单/ });
+});
