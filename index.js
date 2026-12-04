@@ -215,6 +215,19 @@ export async function playlists() {
   fail("unsupported", "账号歌单数量超过插件当前支持范围");
 }
 
+export async function addToPlaylist({ id: value, trackIds = [] }) {
+  requireAccount();
+  const playlistId = id(value);
+  const tracks = [...new Set(trackIds.map(id))];
+  if (!tracks.length) return;
+  await api("/api/playlist/manipulate/tracks", {
+    op: "add",
+    pid: playlistId,
+    trackIds: JSON.stringify(tracks),
+    imme: "true",
+  });
+}
+
 // 「我喜欢的音乐」歌单封面；只在第一次需要时取一次。
 async function likedCover(listId) {
   const cached = host.storage.get("likedCover");

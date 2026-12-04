@@ -61,6 +61,33 @@ async function runtime(language = "en") {
   return { env, store, prompts, requests, plugin: main.namespace, models: modules.get(path.join(root, "models.js")).namespace, i18n: modules.get(path.join(root, "i18n.js")).namespace };
 }
 
+test("添加到歌单使用原始歌曲编号，且不会重复发送同一编号", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.body = { code: 200 };
+  await r.plugin.addToPlaylist({ id: "7", trackIds: ["9007199254740993", "9", "9"] });
+  assert.equal(r.requests.length, 1);
+  const { url, payload: { op, pid, trackIds, imme } } = r.requests[0];
+  assert.equal(url, "https://interfacepc.music.163.com/eapi/playlist/manipulate/tracks");
+  assert.deepEqual({ op, pid, trackIds, imme }, {
+    op: "add", pid: "7", trackIds: '["9007199254740993","9"]', imme: "true",
+  });
+});
+
+test("添加到歌单检查登录和编号，并传递服务错误", async () => {
+  const r = await runtime("zh-CN");
+  const args = { id: "7", trackIds: ["9"] };
+  await assert.rejects(r.plugin.addToPlaylist(args), { code: "signIn" });
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  await assert.rejects(r.plugin.addToPlaylist({ ...args, trackIds: ["invalid"] }), { code: "unavailable" });
+  await r.plugin.addToPlaylist({ ...args, trackIds: [] });
+  assert.equal(r.requests.length, 0);
+  r.env.body = { code: 403, message: "无权操作该歌单" };
+  await assert.rejects(r.plugin.addToPlaylist(args), { code: "failed", message: /无权操作该歌单/ });
+});
+
 test("收藏专辑兼容音乐库的数组读取，保留分页参数且空页结束", async () => {
   const r = await runtime("zh-CN");
   r.store.set("cookies", { MUSIC_U: "fixture-session" });
