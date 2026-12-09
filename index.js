@@ -919,10 +919,10 @@ function missingOnlineLyrics(lrc, response) {
   return !text || LYRIC_PLACEHOLDER.test(text);
 }
 
-// 逐字歌词（yrc）的行头是 [行起点ms,行时长ms]，之后每个 (...) 是「字起点,字时长,未知」。
+// 逐字歌词（yrc）的行头是 [行起点ms,行时长ms]，字级时间标签是 (字起点,字时长,未知)。
 // 第三位恒为 0，网易云未使用，忽略即可。
 const LYRIC_LINE = /^\[(\d+),(\d+)\](.*)$/;
-const LYRIC_WORD = /\((\d+),(\d+),\d+\)([^()]*)/g;
+const LYRIC_WORD_TAG = /\((\d+),(\d+),\d+\)/g;
 const LYRIC_TAG = /^\[[a-z]+:.*\]$/i;
 // 行内/行首的残留时间标签，只用于没有逐字标签时的正文清理。
 const LEADING_TAGS = /^(?:\[[^\]]*\]|\(\d+,\d+,\d+\))+/;
@@ -969,9 +969,14 @@ function parseYrc(yrc, translationLrc = "") {
     if (!match) continue;
     const start = Number(match[1]);
     const end = start + Number(match[2]);
+    const content = match[3];
     const words = [];
-    // 定位到所有 (起点,时长,0) 之后，字与字之间只有时间标签，文字本身仍是连续的。
-    for (const [, ws, wd, body] of match[3].matchAll(LYRIC_WORD)) {
+    // 只按合法时间标签切分，相邻标签之间的正文（包括括号）原样保留。
+    const tags = [...content.matchAll(LYRIC_WORD_TAG)];
+    for (let i = 0; i < tags.length; i++) {
+      const tag = tags[i];
+      const [, ws, wd] = tag;
+      const body = content.slice(tag.index + tag[0].length, tags[i + 1]?.index ?? content.length);
       if (!body) continue;
       const wordStart = Number(ws);
       words.push({ start: wordStart, end: wordStart + Number(wd), text: body });
@@ -980,7 +985,7 @@ function parseYrc(yrc, translationLrc = "") {
     // 有逐字标签时正文一律由 words 拼回，避免残留 (起点,时长,0) 时间标签。
     const body = words.length
       ? words.map((w) => w.text).join("")
-      : match[3].replace(LEADING_TAGS, "");
+      : content.replace(LEADING_TAGS, "");
     if (!body.trim()) continue;
     const line = { start, end, text: body };
     const translated = matchTranslation(translation, start, end);
