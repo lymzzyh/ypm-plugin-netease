@@ -463,6 +463,42 @@ test("逐字歌词解析出字级时间，正文不残留时间标签", async ()
   assert.equal(out.lines[1].text, "第二行");
 });
 
+test("逐字歌词保留段内和跨段的括号正文", async () => {
+  const r = await runtime();
+  for (const [yrc, words] of [
+    ["[0,1000](0,500,0)Hello (live) (500,500,0)world!", [
+      { start: 0, end: 500, text: "Hello (live) " },
+      { start: 500, end: 1000, text: "world!" },
+    ]],
+    ["[0,1000](0,400,0)Hello (live(400,600,0)) world!(1000,0,0)", [
+      { start: 0, end: 400, text: "Hello (live" },
+      { start: 400, end: 1000, text: ") world!" },
+    ]],
+  ]) {
+    r.env.body = { code: 200, yrc: { lyric: yrc } };
+    const out = await r.plugin.lyrics({ id: "1" });
+    assert.deepEqual(JSON.parse(JSON.stringify(out.lines)), [
+      { start: 0, end: 1000, text: "Hello (live) world!", words },
+    ]);
+  }
+});
+
+test("逐字歌词仅按合法时间戳切分，保留嵌套括号和不完整标签", async () => {
+  const r = await runtime();
+  r.env.body = {
+    code: 200,
+    yrc: { lyric: "[1000,1000](1000,0,0)(1000,500,0)Hello (12,34) (1500,500,0)(1,2,x) (live (acoustic))!" },
+  };
+  const out = await r.plugin.lyrics({ id: "1" });
+  assert.deepEqual(JSON.parse(JSON.stringify(out.lines)), [{
+    start: 1000, end: 2000, text: "Hello (12,34) (1,2,x) (live (acoustic))!",
+    words: [
+      { start: 1000, end: 1500, text: "Hello (12,34) " },
+      { start: 1500, end: 2000, text: "(1,2,x) (live (acoustic))!" },
+    ],
+  }]);
+});
+
 test("逐字歌词的翻译按时间戳对齐而不是按行号", async () => {
   const yrc = "[5000,600](5000,300,0)第二(5300,300,0)行\n[1000,500](1000,500,0)第一行";
   const r = await runtime();
