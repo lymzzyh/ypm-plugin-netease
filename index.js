@@ -919,11 +919,95 @@ function missingOnlineLyrics(lrc, response) {
   return !text || LYRIC_PLACEHOLDER.test(text);
 }
 
+// 逐字歌词（yrc）的行头是 [行起点ms,行时长ms]，之后每个 (...) 是「字起点,字时长,未知」。
+// 第三位恒为 0，网易云未使用，忽略即可。
+const LYRIC_LINE = /^\[(\d+),(\d+)\](.*)$/;
+const LYRIC_WORD = /\((\d+),(\d+),\d+\)([^()]*)/g;
+const LYRIC_TAG = /^\[[a-z]+:.*\]$/i;
+// 行内/行首的残留时间标签，只用于没有逐字标签时的正文清理。
+const LEADING_TAGS = /^(?:\[[^\]]*\]|\(\d+,\d+,\d+\))+/;
+const TRANSLATION_TOLERANCE = 800;
+function parseLrcLines(text) {
+  const map = new Map();
+  for (const raw of String(text || "").split("\n")) {
+    const line = raw.trim();
+    const match = /^\[(\d+):(\d+)(?:[.:](\d+))?\](.*)$/.exec(line);
+    if (!match) continue;
+    const [, m, s, ms = "0", body] = match;
+    if (!body.trim()) continue;
+    const start = Number(m) * 60000 + Number(s) * 1000 + Number(ms.padEnd(3, "0").slice(0, 3));
+    if (!map.has(start)) map.set(start, { at: start, text: body });
+  }
+  return [...map.values()].sort((a, b) => a.at - b.at);
+}
+
+// 找起点最接近的译文行；退一步也接受落在本行区间内的译文。
+function matchTranslation(list, start, end) {
+  let best = null;
+  let distance = TRANSLATION_TOLERANCE;
+  for (const item of list) {
+    const gap = Math.abs(item.at - start);
+    if (gap <= distance) {
+      distance = gap;
+      best = item;
+    }
+  }
+  if (best) return best.text;
+  const inside = list.find((item) => item.at > start && item.at < end);
+  return inside ? inside.text : "";
+}
+
+// 把 yrc 转成宿主优先读取的 lines[].words 结构；同一行被拆成多段时可重复 [起点,时长] 头。
+function parseYrc(yrc, translationLrc = "") {
+  const translation = parseLrcLines(translationLrc);
+  const lines = [];
+  const byStart = new Map();
+  for (const raw of String(yrc || "").split("\n")) {
+    const text = raw.trim();
+    if (!text || LYRIC_TAG.test(text)) continue;
+    const match = LYRIC_LINE.exec(text);
+    if (!match) continue;
+    const start = Number(match[1]);
+    const end = start + Number(match[2]);
+    const words = [];
+    // 定位到所有 (起点,时长,0) 之后，字与字之间只有时间标签，文字本身仍是连续的。
+    for (const [, ws, wd, body] of match[3].matchAll(LYRIC_WORD)) {
+      if (!body) continue;
+      const wordStart = Number(ws);
+      words.push({ start: wordStart, end: wordStart + Number(wd), text: body });
+    }
+    // 没有逐字标签的行走 lrc 降级，保留整行时间，不伪造字级切分。
+    // 有逐字标签时正文一律由 words 拼回，避免残留 (起点,时长,0) 时间标签。
+    const body = words.length
+      ? words.map((w) => w.text).join("")
+      : match[3].replace(LEADING_TAGS, "");
+    if (!body.trim()) continue;
+    const line = { start, end, text: body };
+    const translated = matchTranslation(translation, start, end);
+    if (translated) line.translation = translated;
+    if (words.length) line.words = words;
+    // 同一起点的多段合并成一行，否则宿主会在同一时刻反复跳行。
+    const existing = byStart.get(start);
+    if (existing) {
+      existing.text += body;
+      if (words.length) existing.words = [...(existing.words || []), ...words];
+      existing.end = Math.max(existing.end, end);
+      continue;
+    }
+    byStart.set(start, line);
+    lines.push(line);
+  }
+  lines.sort((a, b) => a.start - b.start);
+  return lines.length ? lines : undefined;
+}
+
 export async function lyrics({ id: value }) {
   const songId = id(value);
   const j = await api("/api/song/lyric", { id: songId, tv: -1, lv: -1, rv: -1, kv: -1, _nmclfl: 1 });
   let lrc = j.lrc?.lyric || "";
   let translation = j.tlyric?.lyric || "";
+  // yrc 才是带逐字时间的版本；取不到就只交行级 lrc，由宿主退回逐行滚动。
+  let lines = parseYrc(lyricText(j.yrc), translation);
   // 云盘歌曲没有在线歌词时，取上传文件内嵌的 LYRICS 标签；普通曲库文件不带歌词。
   const account = hasSession() ? host.storage.get("account") : null;
   if (missingOnlineLyrics(lrc, j) && account?.id) {
@@ -933,11 +1017,17 @@ export async function lyrics({ id: value }) {
       if (embedded.trim()) {
         lrc = embedded;
         translation = lyricText(cloud.tlyric);
+        // 内嵌歌词一般没有逐字信息，换源后必须丢掉上一首的 lines。
+        lines = undefined;
       }
     } catch (_) { /* 内嵌歌词是可选的，取不到时保持无歌词 */ }
   }
   const hideTranslation = typeof host.setting === "function" && host.setting("hideLyricTranslation") === "true";
-  return { lrc, translation: hideTranslation ? "" : translation };
+  const result = { lrc, translation: hideTranslation ? "" : translation };
+  if (lines) {
+    result.lines = hideTranslation ? lines.map(({ translation: _, ...rest }) => rest) : lines;
+  }
+  return result;
 }
 
 // 歌曲评论：热门评论取接口返回的 hotComments 精选列表，最新评论按 offset 分页。

@@ -442,6 +442,88 @@ test("未登录时不请求云盘歌词", async () => {
   assert.equal(r.requests.length, 1);
 });
 
+test("逐字歌词解析出字级时间，正文不残留时间标签", async () => {
+  // 行头是 [行起点,行时长]，每个 (起点,时长,0) 之后是本段文字。
+  const yrc = "[0,1000](0,200,0)Hel(200,200,0)lo (400,300,0)wor(700,300,0)ld\n[1000,800](1000,400,0)第二(1400,400,0)行";
+  const r = await runtime();
+  r.env.body = { code: 200, lrc: { lyric: "[00:00.00]Hello world\n[00:01.00]第二行" }, yrc: { lyric: yrc } };
+  const out = await r.plugin.lyrics({ id: "1" });
+  assert.equal(out.lines.length, 2);
+  // 宿主显示的是 text 字段，逐字时间标签不能漏进正文。
+  assert.equal(out.lines[0].text, "Hello world");
+  assert.equal(out.lines[0].start, 0);
+  assert.equal(out.lines[0].end, 1000);
+  assert.deepEqual(JSON.parse(JSON.stringify(out.lines[0].words)), [
+    { start: 0, end: 200, text: "Hel" },
+    { start: 200, end: 400, text: "lo " },
+    { start: 400, end: 700, text: "wor" },
+    { start: 700, end: 1000, text: "ld" },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(out.lines[1].words.map((w) => w.text))), ["第二", "行"]);
+  assert.equal(out.lines[1].text, "第二行");
+});
+
+test("逐字歌词的翻译按时间戳对齐而不是按行号", async () => {
+  const yrc = "[5000,600](5000,300,0)第二(5300,300,0)行\n[1000,500](1000,500,0)第一行";
+  const r = await runtime();
+  r.env.body = {
+    code: 200,
+    lrc: { lyric: "[00:01.00]第一行\n[00:05.00]第二行" },
+    tlyric: { lyric: "[00:01.00]Line one\n[00:05.60]偏移过的译文" },
+    yrc: { lyric: yrc },
+  };
+  const out = await r.plugin.lyrics({ id: "1" });
+  // yrc 行序与 lrc 相反时仍按时间升序输出。
+  assert.deepEqual(JSON.parse(JSON.stringify(out.lines.map((l) => l.start))), [1000, 5000]);
+  assert.equal(out.lines[0].translation, "Line one");
+  // 只有秒级时间戳时按整秒对齐。
+  assert.equal(out.lines[1].translation, "偏移过的译文");
+});
+
+test("没有逐字歌词时只返回行级歌词，不伪造 words", async () => {
+  const r = await runtime();
+  r.env.body = { code: 200, lrc: { lyric: "[00:01.00]普通歌词" } };
+  const out = await r.plugin.lyrics({ id: "1" });
+  assert.equal(out.lines, undefined);
+  assert.equal(out.lrc, "[00:01.00]普通歌词");
+});
+
+test("逐字歌词里缺字级标签的行只保留行时间", async () => {
+  const r = await runtime();
+  r.env.body = { code: 200, lrc: { lyric: "" }, yrc: { lyric: "[0,500][by:作者]纯行级\n[600,400](600,400,0)有(1000,0,0)字" } };
+  const out = await r.plugin.lyrics({ id: "1" });
+  assert.equal(out.lines[0].text, "纯行级");
+  assert.equal(out.lines[0].words, undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(out.lines[1].words.map((w) => w.text))), ["有", "字"]);
+});
+
+test("隐藏翻译设置同时清掉逐字行的译文", async () => {
+  const r = await runtime();
+  r.env.body = {
+    code: 200, lrc: { lyric: "" }, tlyric: { lyric: "[00:01.00]Translated" },
+    yrc: { lyric: "[1000,500](1000,500,0)原文" },
+  };
+  const shown = await r.plugin.lyrics({ id: "1" });
+  assert.equal(shown.lines[0].translation, "Translated");
+  r.env.settings.hideLyricTranslation = "true";
+  const hidden = await r.plugin.lyrics({ id: "1" });
+  assert.equal(hidden.translation, "");
+  assert.equal(hidden.lines[0].translation, undefined);
+  assert.equal(hidden.lines[0].text, "原文");
+});
+
+test("回退到云盘内嵌歌词时不保留在线逐字歌词", async () => {
+  const r = await runtime();
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42", name: "测试用户" });
+  r.env.reply = (payload) => payload.songId
+    ? { code: 200, lrc: "[00:01.00]内嵌歌词" }
+    : { code: 200, uncollected: true, lrc: { lyric: "" }, yrc: { lyric: "[1000,500](1000,500,0)在线逐字" } };
+  const out = await r.plugin.lyrics({ id: "7" });
+  assert.equal(out.lrc, "[00:01.00]内嵌歌词");
+  assert.equal(out.lines, undefined);
+});
+
 test("云盘歌词不可用时保持空歌词而不是报错", async () => {
   const r = await runtime();
   r.store.set("cookies", { MUSIC_U: "fixture-session" });
