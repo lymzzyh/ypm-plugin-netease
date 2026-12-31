@@ -249,7 +249,8 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
     if (payload.limit === 50) return { code: 200, data: { list: [{ data: track(5, "最近一") }] } };
     return { code: 200, data: { dailySongs: [track(1, "日推一"), track(2, "日推二")] } };
   };
-  r.env.now = Date.parse("2026-12-19T15:59:59Z");
+  // 网易云每日推荐在北京时间 06:00 更新：06:00 前仍属于前一天的日推。
+  r.env.now = Date.parse("2026-12-19T21:59:59Z");
   const home = await r.plugin.home();
   const modes = home.sections.find((s) => s.style === "modes").modes;
   // 大卡：每日推荐 + 推荐歌单；小行：心动模式 / 我喜欢的音乐 / 最近播放 / 私人漫游
@@ -274,7 +275,7 @@ test("首页把心动模式排在小行，前两张大卡有内容", async () =>
   assert.equal(home.sections.find((s) => s.style === "shelf").playlists.map((p) => p.id).join(","), "88");
   // 有日推大卡时不再重复放每日推荐链接
   assert.ok(!home.sections.some((s) => s.links?.some((l) => l.page === "daily")));
-  // 北京时间跨日后，刷新首页必须引用新的详情缓存键。
+  // 北京时间 06:00 日推更新后，刷新首页必须引用新的详情缓存键。
   r.env.now += 1000;
   const nextHome = await r.plugin.home();
   assert.equal(nextHome.sections.find((s) => s.style === "modes").modes[0].playlist, "daily-recommendations-2026-12-20");
@@ -423,6 +424,109 @@ test("每日推荐歌曲按每日推荐场景请求全曲试听，非日推歌�
   };
   assert.equal((await fresh.plugin.stream({ id: "100" })).url, "https://m.music.126.net/full");
   assert.deepEqual(attempts, [undefined, 35]);
+});
+
+test("每日推荐请求期间换号或重登时不写入新会话的缓存", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.settings.quality = "standard";
+  let dailyCalls = 0;
+  const attempts = [];
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
+      dailyCalls++;
+      if (dailyCalls === 1) {
+        // 请求期间退出原账号并重新登录（会话代次变化）。
+        r.store.set("sessionEpoch", 1);
+        r.store.set("cookies", { MUSIC_U: "other-session" });
+        r.store.set("account", { id: "43" });
+        return { code: 200, data: { dailySongs: [{ id: 100, name: "旧会话日推", ar: [], al: {}, dt: 1000 }] } };
+      }
+      return { code: 200, data: { dailySongs: [{ id: 200, name: "新会话日推", ar: [], al: {}, dt: 1000 }] } };
+    }
+    attempts.push(payload.trialMode);
+    if (payload.trialMode === 35) return { code: 200, data: [{ url: "https://m.music.126.net/daily", level: "standard" }] };
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+  };
+  await r.plugin.browse({ page: "daily" });
+  attempts.length = 0;
+  // 旧会话的列表不能记到新会话名下；100 不在新会话日推中，只能按普通请求处理。
+  await assert.rejects(r.plugin.stream({ id: "100" }), (e) => e.code === "unavailable");
+  assert.equal(dailyCalls, 2);
+  assert.deepEqual(attempts, [undefined]);
+});
+
+test("每日推荐请求跨过北京时间 06:00 时不把旧列表记为新的日推", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.settings.quality = "standard";
+  r.env.now = Date.parse("2026-12-20T21:59:59Z"); // 北京时间 12-21 05:59:59
+  let dailyCalls = 0;
+  const attempts = [];
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
+      dailyCalls++;
+      if (dailyCalls === 1) {
+        r.env.now += 2000; // 请求期间跨过北京时间 06:00
+        return { code: 200, data: { dailySongs: [{ id: 100, name: "昨日日推", ar: [], al: {}, dt: 1000 }] } };
+      }
+      return { code: 200, data: { dailySongs: [{ id: 200, name: "今日日推", ar: [], al: {}, dt: 1000 }] } };
+    }
+    attempts.push(payload.trialMode);
+    if (payload.trialMode === 35) return { code: 200, data: [{ url: "https://m.music.126.net/daily", level: "standard" }] };
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+  };
+  await r.plugin.browse({ page: "daily" });
+  attempts.length = 0;
+  await assert.rejects(r.plugin.stream({ id: "100" }), (e) => e.code === "unavailable");
+  assert.equal(dailyCalls, 2);
+  assert.deepEqual(attempts, [undefined]);
+});
+
+test("日推场景不提供全曲时仍回退普通授权播放，会员歌曲不降级", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.settings.quality = "standard";
+  const streamRequests = [];
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
+      return { code: 200, data: { dailySongs: [{ id: 100, name: "日推", ar: [], al: {}, dt: 1000 }] } };
+    }
+    streamRequests.push(payload);
+    if (payload.trialMode === 35) {
+      return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+    }
+    return { code: 200, data: [{ url: "https://m.music.126.net/regular-full", level: "standard", type: "mp3" }] };
+  };
+  await r.plugin.browse({ page: "daily" });
+  streamRequests.length = 0;
+  assert.equal((await r.plugin.stream({ id: "100" })).url, "https://m.music.126.net/regular-full");
+  assert.deepEqual(streamRequests.map((p) => p.trialMode), [35, undefined]);
+});
+
+test("补查每日推荐失败时保留真实错误，不误报为缺少会员权限", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.settings.quality = "standard";
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) return { code: 405 };
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+  };
+  await assert.rejects(r.plugin.stream({ id: "100" }), (e) => e.code === "failed" && /安全验证/.test(e.message));
+
+  const network = await runtime("zh-CN");
+  network.store.set("cookies", { MUSIC_U: "fixture-session" });
+  network.store.set("account", { id: "42" });
+  network.env.settings.quality = "standard";
+  network.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) return Promise.reject(new Error("offline"));
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+  };
+  await assert.rejects(network.plugin.stream({ id: "100" }), (e) => e.code === "failed" && !/会员/.test(e.message));
 });
 
 test("隐藏翻译设置保留原文，关闭后下次获取恢复翻译", async () => {
