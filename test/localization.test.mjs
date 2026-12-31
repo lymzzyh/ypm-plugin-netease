@@ -378,6 +378,53 @@ test("登录失效和网络错误立即报告，不伪装成音质降级", async
   assert.equal(r.requests.length, 1);
 });
 
+test("每日推荐歌曲按每日推荐场景请求全曲试听，非日推歌曲不冒用", async () => {
+  const r = await runtime("zh-CN");
+  r.store.set("cookies", { MUSIC_U: "fixture-session" });
+  r.store.set("account", { id: "42" });
+  r.env.settings.quality = "standard";
+  const streamRequests = [];
+  r.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
+      return { code: 200, data: { dailySongs: [{ id: 100, name: "日推", ar: [], al: {}, dt: 1000 }] } };
+    }
+    streamRequests.push(payload);
+    const songId = JSON.parse(payload.ids)[0];
+    if (songId === "100" && payload.trialMode === 35) {
+      return { code: 200, data: [{ url: "https://m.music.126.net/full", level: "standard", type: "mp3" }] };
+    }
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+  };
+  // 日推已载入：直接带 trialMode 35 请求，不先取试听。
+  await r.plugin.browse({ page: "daily" });
+  streamRequests.length = 0;
+  const full = await r.plugin.stream({ id: "100" });
+  assert.equal(full.url, "https://m.music.126.net/full");
+  assert.deepEqual(streamRequests.map(p => p.trialMode), [35]);
+  // 非日推歌曲即使走普通请求只拿到试听，也不会改用日推场景重试。
+  streamRequests.length = 0;
+  await assert.rejects(r.plugin.stream({ id: "200" }), e => e.code === "unavailable");
+  assert.deepEqual(streamRequests.map(p => p.trialMode), [undefined]);
+  // 未载入日推时（如启动后直接恢复队列）：先普通请求，补查日推后再用场景 35 重试。
+  const fresh = await runtime("zh-CN");
+  fresh.store.set("cookies", { MUSIC_U: "fixture-session" });
+  fresh.store.set("account", { id: "42" });
+  fresh.env.settings.quality = "standard";
+  const attempts = [];
+  fresh.env.reply = (payload, url) => {
+    if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
+      return { code: 200, data: { dailySongs: [{ id: 100, name: "日推", ar: [], al: {}, dt: 1000 }] } };
+    }
+    attempts.push(payload.trialMode);
+    if (payload.trialMode === 35) {
+      return { code: 200, data: [{ url: "https://m.music.126.net/full", level: "standard", type: "mp3", freeTrialInfo: null }] };
+    }
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+  };
+  assert.equal((await fresh.plugin.stream({ id: "100" })).url, "https://m.music.126.net/full");
+  assert.deepEqual(attempts, [undefined, 35]);
+});
+
 test("隐藏翻译设置保留原文，关闭后下次获取恢复翻译", async () => {
   const r = await runtime("zh-CN");
   const original = "[00:01.00]Original 原文\n[00:02.00]中文歌词";
