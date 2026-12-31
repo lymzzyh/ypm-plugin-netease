@@ -55,7 +55,7 @@ The plugin follows the application’s interface language. Track names, artist n
 
 ## Playback and compatibility
 
-Playback depends on your subscription, purchased tracks, regional availability, and licensing. Preview clips are not presented as full tracks. The plugin does not bypass access restrictions or provide downloads.
+Playback depends on your subscription, purchased tracks, regional availability, and licensing. Tracks in today's Daily Recommendations are requested as the daily-recommendation scene, so non-members can play the ones NetEase allows as full-song trials; other scenes still follow account entitlements. Preview clips are not presented as full tracks. The plugin does not bypass access restrictions or provide downloads.
 
 The plugin uses NetEase client endpoints, which may change or require verification. If sign-in is blocked, complete verification in the official NetEase app and try again. A sign-in attempt lasts up to eight minutes; a playlist supports up to 10,000 tracks. Very large playlists may reach YesPlayMusic’s request timeout.
 

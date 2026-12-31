@@ -5,10 +5,14 @@ import { t } from "./i18n.js";
 const PAGE = 50;
 const COMMENT_PAGE = 20;
 const DAILY_PLAYLIST = /^daily-recommendations-\d{4}-\d{2}-\d{2}$/;
-// 宿主按歌单 ID 缓存详情；按网易云的日期换 ID，避免刷新首页后仍打开昨天的列表。
-const dailyPlaylistId = () => `daily-recommendations-${new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10)}`;
+// 宿主按歌单 ID 缓存详情；网易云每日推荐在北京时间 06:00 更新，按此换 ID，避免刷新首页后仍打开昨天的列表。
+const DAILY_ROLLOVER_MS = (8 - 6) * 60 * 60 * 1000;
+const dailyDate = () => new Date(Date.now() + DAILY_ROLLOVER_MS).toISOString().slice(0, 10);
+const dailyPlaylistId = () => `daily-recommendations-${dailyDate()}`;
 const LIKED_TTL = 30000;
 const LIKED_PAGE_TTL = 5 * 60 * 1000;
+// 网易云 player/url/v1 的 trialMode 场景号：35 表示每日推荐（全曲试听）。
+const DAILY_TRIAL_MODE = 35;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
 const currentId = () => host.storage.get("account")?.id || "";
@@ -19,6 +23,7 @@ const isLikedPlaylist = (x, userId) => Number(x?.specialType) === 5 && (!userId 
 let loginSequence = 0;
 let likedPlaylistCache = null;
 let likedCache = null;
+let dailySongCache = null;
 
 export async function account() {
   if (!hasSession()) return null;
@@ -119,6 +124,7 @@ export function signOut() {
   loginSequence++;
   likedPlaylistCache = null;
   likedCache = null;
+  dailySongCache = null;
   resetSession();
 }
 
@@ -193,9 +199,27 @@ export async function artist({ id: value }) {
   return { artist: withImages(model.artist(j.artist)), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
 }
 
+const dailyKey = () => `${sessionKey(currentId())}:${dailyDate()}`;
+
 async function dailyTracks() {
+  // 请求前捕获账号、登录代次和日推日期，返回时若已变化则不写入缓存。
+  const key = dailyKey();
   const j = await api("/api/v3/discovery/recommend/songs", {});
-  return (j.data?.dailySongs || []).map((x) => model.track(x));
+  const songs = j.data?.dailySongs || [];
+  // 记住今天的日推，播放时据此声明每日推荐场景，非日推歌曲不冒用。
+  if (hasSession() && dailyKey() === key) {
+    dailySongCache = { key, ids: new Set(songs.map((x) => String(x.id))) };
+  }
+  return songs.map((x) => model.track(x));
+}
+
+// 日推列表通常已由首页或日推页载入；直接播放队列里的日推歌曲时再补拉一次。
+async function dailySongIds() {
+  const key = dailyKey();
+  if (hasSession() && dailySongCache?.key === key) return dailySongCache.ids;
+  // 补查失败时保留真实错误（登录失效、网络或安全验证），不要误报成缺少会员权限。
+  await dailyTracks();
+  return hasSession() && dailySongCache?.key === key ? dailySongCache.ids : null;
 }
 
 export async function playlist({ id: value }) {
@@ -978,14 +1002,34 @@ export async function stream({ id: value, quality = "high" }) {
   // 插件设置优先于宿主的默认档位；空设置保留原来的跟随行为。
   const selected = order.includes(setting) ? setting : order.includes(quality) ? quality : "high";
   const songId = id(value);
-  for (const candidate of order.slice(order.indexOf(selected))) {
-    const level = levels[candidate];
-    const j = await api("/api/song/enhance/player/url/v1", { ids: JSON.stringify([songId]), level, encodeType: "flac" });
-    const s = j.data?.[0];
-    // 无完整音频时只向下尝试；登录失效、网络和验证错误由 api 原样报告。
-    if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) continue;
-    if (!/^https?:\/\//i.test(s.url)) fail("unavailable", "网易云未返回有效的音频地址");
-    return { url: s.url.replace(/^http:\/\//i, "https://"), type: s.type || "mp3", quality: s.level || level, bitRate: s.br || 0, size: s.size || 0 };
+  async function request(trialMode, usable = () => true) {
+    for (const candidate of order.slice(order.indexOf(selected))) {
+      // 日推场景请求前后都校验会话与日推日期，期间变化就不再沿用旧资格。
+      if (!usable()) return null;
+      const level = levels[candidate];
+      const data = { ids: JSON.stringify([songId]), level, encodeType: "flac" };
+      if (trialMode !== undefined) data.trialMode = trialMode;
+      const j = await api("/api/song/enhance/player/url/v1", data);
+      if (!usable()) return null;
+      const s = j.data?.[0];
+      // 无完整音频时只向下尝试；登录失效、网络和验证错误由 api 原样报告。
+      if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) continue;
+      if (!/^https?:\/\//i.test(s.url)) fail("unavailable", "网易云未返回有效的音频地址");
+      return { url: s.url.replace(/^http:\/\//i, "https://"), type: s.type || "mp3", quality: s.level || level, bitRate: s.br || 0, size: s.size || 0 };
+    }
+    return null;
+  }
+  // 普通授权播放路径优先：会员、已购和普通歌曲保持原有最高可用音质。
+  const regular = await request(undefined);
+  if (regular) return regular;
+  // 普通路径拿不到全曲时，才确认歌曲属于当天日推并按每日推荐场景申请试听全曲。
+  if (hasSession()) {
+    const ids = await dailySongIds();
+    const key = dailyKey();
+    if (ids?.has(songId) && hasSession() && dailySongCache?.key === key) {
+      const daily = await request(DAILY_TRIAL_MODE, () => hasSession() && dailyKey() === key);
+      if (daily) return daily;
+    }
   }
   fail("unavailable", hasSession() ? "此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲" : "此歌曲需要登录或相应会员权限，请先扫码登录网易云音乐");
 }
