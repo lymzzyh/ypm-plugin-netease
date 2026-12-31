@@ -1002,12 +1002,15 @@ export async function stream({ id: value, quality = "high" }) {
   // 插件设置优先于宿主的默认档位；空设置保留原来的跟随行为。
   const selected = order.includes(setting) ? setting : order.includes(quality) ? quality : "high";
   const songId = id(value);
-  async function request(trialMode) {
+  async function request(trialMode, usable = () => true) {
     for (const candidate of order.slice(order.indexOf(selected))) {
+      // 日推场景请求前后都校验会话与日推日期，期间变化就不再沿用旧资格。
+      if (!usable()) return null;
       const level = levels[candidate];
       const data = { ids: JSON.stringify([songId]), level, encodeType: "flac" };
       if (trialMode !== undefined) data.trialMode = trialMode;
       const j = await api("/api/song/enhance/player/url/v1", data);
+      if (!usable()) return null;
       const s = j.data?.[0];
       // 无完整音频时只向下尝试；登录失效、网络和验证错误由 api 原样报告。
       if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) continue;
@@ -1016,20 +1019,15 @@ export async function stream({ id: value, quality = "high" }) {
     }
     return null;
   }
-  const key = dailyKey();
-  const knownDaily = hasSession() && dailySongCache?.key === key && dailySongCache.ids.has(songId);
-  const first = await request(knownDaily ? DAILY_TRIAL_MODE : undefined);
-  if (first) return first;
-  // 日推场景不再提供全曲时，仍走普通授权路径（例如会员或已购）。
-  if (knownDaily) {
-    const regular = await request(undefined);
-    if (regular) return regular;
-  }
-  // 未载入过今天的日推（例如启动后直接恢复播放）时，补查一次再按每日推荐场景请求全曲。
-  if (hasSession() && !knownDaily && dailySongCache?.key !== key) {
+  // 普通授权播放路径优先：会员、已购和普通歌曲保持原有最高可用音质。
+  const regular = await request(undefined);
+  if (regular) return regular;
+  // 普通路径拿不到全曲时，才确认歌曲属于当天日推并按每日推荐场景申请试听全曲。
+  if (hasSession()) {
     const ids = await dailySongIds();
-    if (ids?.has(songId)) {
-      const daily = await request(DAILY_TRIAL_MODE);
+    const key = dailyKey();
+    if (ids?.has(songId) && hasSession() && dailySongCache?.key === key) {
+      const daily = await request(DAILY_TRIAL_MODE, () => hasSession() && dailyKey() === key);
       if (daily) return daily;
     }
   }

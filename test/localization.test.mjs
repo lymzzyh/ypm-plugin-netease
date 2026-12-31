@@ -396,12 +396,12 @@ test("每日推荐歌曲按每日推荐场景请求全曲试听，非日推歌�
     }
     return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
   };
-  // 日推已载入：直接带 trialMode 35 请求，不先取试听。
+  // 日推已载入：先走普通授权路径，普通请求只拿到试听时再用 trialMode 35 请求全曲。
   await r.plugin.browse({ page: "daily" });
   streamRequests.length = 0;
   const full = await r.plugin.stream({ id: "100" });
   assert.equal(full.url, "https://m.music.126.net/full");
-  assert.deepEqual(streamRequests.map(p => p.trialMode), [35]);
+  assert.deepEqual(streamRequests.map(p => p.trialMode), [undefined, 35]);
   // 非日推歌曲即使走普通请求只拿到试听，也不会改用日推场景重试。
   streamRequests.length = 0;
   await assert.rejects(r.plugin.stream({ id: "200" }), e => e.code === "unavailable");
@@ -485,11 +485,11 @@ test("每日推荐请求跨过北京时间 06:00 时不把旧列表记为新的�
   assert.deepEqual(attempts, [undefined]);
 });
 
-test("日推场景不提供全曲时仍回退普通授权播放，会员歌曲不降级", async () => {
+test("会员歌曲优先走普通授权播放，不被日推试听音质降级", async () => {
   const r = await runtime("zh-CN");
   r.store.set("cookies", { MUSIC_U: "fixture-session" });
   r.store.set("account", { id: "42" });
-  r.env.settings.quality = "standard";
+  r.env.settings.quality = "hires";
   const streamRequests = [];
   r.env.reply = (payload, url) => {
     if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
@@ -497,15 +497,50 @@ test("日推场景不提供全曲时仍回退普通授权播放，会员歌曲�
     }
     streamRequests.push(payload);
     if (payload.trialMode === 35) {
-      return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: "standard", freeTrialInfo: { start: 0, end: 45 } }] };
+      // 日推场景只能给标准音质全曲。
+      return { code: 200, data: [{ url: "https://m.music.126.net/daily-standard", level: "standard", type: "mp3" }] };
     }
-    return { code: 200, data: [{ url: "https://m.music.126.net/regular-full", level: "standard", type: "mp3" }] };
+    if (payload.level === "hires") {
+      return { code: 200, data: [{ url: "https://m.music.126.net/regular-hires", level: "hires", type: "flac" }] };
+    }
+    return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: payload.level, freeTrialInfo: { start: 0, end: 45 } }] };
   };
   await r.plugin.browse({ page: "daily" });
   streamRequests.length = 0;
-  assert.equal((await r.plugin.stream({ id: "100" })).url, "https://m.music.126.net/regular-full");
-  assert.deepEqual(streamRequests.map((p) => p.trialMode), [35, undefined]);
+  const song = await r.plugin.stream({ id: "100" });
+  assert.equal(song.url, "https://m.music.126.net/regular-hires");
+  assert.equal(song.quality, "hires");
+  assert.deepEqual(streamRequests.map((p) => p.trialMode), [undefined]);
 });
+
+for (const [label, change] of [
+  ["换号", (r) => { r.store.set("sessionEpoch", 1); r.store.set("cookies", { MUSIC_U: "other-session" }); r.store.set("account", { id: "43" }); }],
+  ["跨过北京时间 06:00", (r) => { r.env.now += 2000; }],
+]) {
+  test(`日推播放请求期间${label}时丢弃旧结果并停止后续降级`, async () => {
+    const r = await runtime("zh-CN");
+    r.store.set("cookies", { MUSIC_U: "fixture-session" });
+    r.store.set("account", { id: "42" });
+    r.env.settings.quality = "hires";
+    r.env.now = Date.parse("2026-12-20T21:59:59Z"); // 北京时间 12-21 05:59:59
+    let trialRequests = 0;
+    r.env.reply = (payload, url) => {
+      if (url.endsWith("/eapi/v3/discovery/recommend/songs")) {
+        return { code: 200, data: { dailySongs: [{ id: 100, name: "日推", ar: [], al: {}, dt: 1000 }] } };
+      }
+      if (payload.trialMode === 35) {
+        trialRequests++;
+        // 第一档日推请求返回时已经换号或进入新一天，不能返回这份结果，也不再尝试其余音质。
+        change(r);
+        return { code: 200, data: [{ url: "https://m.music.126.net/stale-full", level: payload.level, type: "flac" }] };
+      }
+      return { code: 200, data: [{ url: "https://m.music.126.net/preview", level: payload.level, freeTrialInfo: { start: 0, end: 45 } }] };
+    };
+    await r.plugin.browse({ page: "daily" });
+    await assert.rejects(r.plugin.stream({ id: "100" }), (e) => e.code === "unavailable");
+    assert.equal(trialRequests, 1);
+  });
+}
 
 test("补查每日推荐失败时保留真实错误，不误报为缺少会员权限", async () => {
   const r = await runtime("zh-CN");
